@@ -80,9 +80,15 @@ class Indexer:
 		Write index information for a key to the index file
 		"""
 
-		if self.data.get(key, None) is not None:
-			delta = end_index - old_value_end
-			for entry in self.data.values():
+		# If the value length changed, every entry that starts after the old value
+		# end must shift by the same delta. This has to happen even on a key's first
+		# write (when it is not yet in self.data), otherwise neighbor offsets silently
+		# go stale and later get trusted, corrupting unrelated keys.
+		delta = end_index - old_value_end
+		if delta != 0:
+			for entry_key, entry in self.data.items():
+				if entry_key == key:
+					continue
 				if entry[0] > old_value_end:
 					entry[0] += delta
 					entry[1] += delta

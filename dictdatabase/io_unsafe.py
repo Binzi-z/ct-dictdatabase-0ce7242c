@@ -28,6 +28,26 @@ class PartialFileHandle:
 	indexer: indexing.Indexer
 
 
+def _key_token(key: str) -> bytes:
+	"""The bytes that introduce a key in the json file, e.g. `"key":`."""
+	return f'"{key}":'.encode()
+
+
+def _value_offset_is_valid(prefix_region: bytes, key: str) -> bool:
+	"""
+	Return True if `prefix_region` (the file bytes ending right before a value)
+	confirms that the value belongs to `key`, i.e. it ends with the key token
+	`"key":` optionally followed by a single space.
+
+	This guards against trusting a cached index offset that has drifted onto a
+	different key's value (which can happen when concurrent readers/writers rewrite
+	the shared index). The value-hash check alone is not enough: a drifted offset
+	can still land on bytes that hash to the cached value.
+	"""
+	token = _key_token(key)
+	return prefix_region.endswith(token) or prefix_region.endswith(token + b" ")
+
+
 ########################################################################################
 #### Full Reading
 ########################################################################################
@@ -51,14 +71,29 @@ def read(db_name: str) -> dict:
 def try_read_bytes_using_indexer(indexer: indexing.Indexer, db_name: str, key: str) -> bytes | None:
 	"""
 	Check if the key info is saved in the file's index file.
-	If it is and the value has not changed, return the value bytes.
-	Otherwise return None.
+	If it is, the cached offset still points at this key, and the value has not
+	changed, return the value bytes. Otherwise return None.
 	"""
 
 	if (index := indexer.get(key)) is None:
 		return None
 	start, end, _, _, value_hash = index
-	partial_bytes = io_bytes.read(db_name, start=start, end=end)
+	value_len = end - start
+	if value_len < 0:
+		return None
+
+	# Read a window that also contains the key token preceding the value, so we can
+	# verify the cached offset still points at this key and not a drifted neighbor.
+	token = _key_token(key)
+	window_start = max(0, start - len(token) - 1)
+	window = io_bytes.read(db_name, start=window_start, end=end)
+	if len(window) < value_len:
+		return None
+	prefix_region = window[: len(window) - value_len]
+	partial_bytes = window[len(window) - value_len :]
+
+	if not _value_offset_is_valid(prefix_region, key):
+		return None
 	if value_hash != hashlib.sha256(partial_bytes).hexdigest():
 		return None
 	return partial_bytes
@@ -149,27 +184,35 @@ def try_get_partial_file_handle_by_index(
 	if (index := indexer.get(key)) is None:
 		return None, io_bytes.read(db_name)
 	start, end, indent_level, indent_with, value_hash = index
+	token = _key_token(key)
 
 	# If compression is enabled, all data has to be read from the file
 	if config.use_compression:
 		all_file_bytes = io_bytes.read(db_name)
 		value_bytes = all_file_bytes[start:end]
-		if value_hash != hashlib.sha256(value_bytes).hexdigest():
+		prefix = all_file_bytes[:start]
+		# Verify the cached offset still points at this key (not a drifted neighbor)
+		# before trusting the prefix/suffix snapshot for a whole-file rewrite.
+		if not _value_offset_is_valid(prefix, key) or value_hash != hashlib.sha256(value_bytes).hexdigest():
 			return None, all_file_bytes
 		value_data = orjson.loads(value_bytes)
-		partial_dict = PartialDict(all_file_bytes[:start], key, value_data, start, end, all_file_bytes[end:])
+		partial_dict = PartialDict(prefix, key, value_data, start, end, all_file_bytes[end:])
 
-	# If compression is disabled, only the value and suffix have to be read
+	# If compression is disabled, only the token, value and suffix have to be read
 	else:
-		value_and_suffix_bytes = io_bytes.read(db_name, start=start)
+		window_start = max(0, start - len(token) - 1)
+		window = io_bytes.read(db_name, start=window_start)
+		prefix_region_len = start - window_start
 		value_length = end - start
-		value_bytes = value_and_suffix_bytes[:value_length]
-		if value_hash != hashlib.sha256(value_bytes).hexdigest():
-			# If the hashes don't match, read the prefix to concat the full file bytes
-			prefix_bytes = io_bytes.read(db_name, end=start)
-			return None, prefix_bytes + value_and_suffix_bytes
+		prefix_region = window[:prefix_region_len]
+		value_bytes = window[prefix_region_len : prefix_region_len + value_length]
+		# Verify the cached offset still points at this key before splicing into it.
+		if not _value_offset_is_valid(prefix_region, key) or value_hash != hashlib.sha256(value_bytes).hexdigest():
+			# Offset is stale; reread the whole file so the caller can rescan.
+			return None, io_bytes.read(db_name)
 		value_data = orjson.loads(value_bytes)
-		partial_dict = PartialDict(None, key, value_data, start, end, value_and_suffix_bytes[value_length:])
+		suffix_bytes = window[prefix_region_len + value_length :]
+		partial_dict = PartialDict(None, key, value_data, start, end, suffix_bytes)
 
 	return PartialFileHandle(db_name, partial_dict, indent_level, indent_with, indexer), None
 
