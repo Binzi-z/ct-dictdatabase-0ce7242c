@@ -142,7 +142,7 @@ class AbstractLock:
 	provides a blueprint for derived classes to implement.
 	"""
 
-	__slots__ = ("db_name", "need_lock", "has_lock", "snapshot", "mode", "is_alive" "keep_alive_thread")
+	__slots__ = ("db_name", "need_lock", "has_lock", "snapshot", "mode", "is_alive", "keep_alive_thread")
 
 	db_name: str
 	need_lock: LockFileMeta
@@ -215,14 +215,17 @@ class AbstractLock:
 			self.keep_alive_thread.join()
 			self.keep_alive_thread = None
 
-		for p in ("need_lock", "has_lock"):
-			try:
-				if lock := getattr(self, p, None):
-					os.unlink(lock.path)
-			except FileNotFoundError:
-				pass
-			finally:
-				setattr(self, p, None)
+		# Snapshot paths AFTER join. Thread is done, attributes are final.
+		lock_paths = []
+		for attr in ("need_lock", "has_lock"):
+			lock = getattr(self, attr, None)
+			if lock is not None:
+				lock_paths.append(lock.path)
+			setattr(self, attr, None)
+
+		for path in lock_paths:
+			with contextlib.suppress(FileNotFoundError):
+				os.unlink(path)
 
 	def __enter__(self) -> None:
 		self._lock()

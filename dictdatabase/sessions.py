@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 from contextlib import contextmanager
 from typing import Any, Callable, Generic, Tuple, TypeVar
 
-from . import io_unsafe, locking, utils
+import orjson
+
+from . import io_bytes, io_unsafe, locking, utils
 
 T = TypeVar("T")
 JSONSerializable = TypeVar("JSONSerializable", str, int, float, bool, None, list, dict)
@@ -78,12 +81,14 @@ class SessionFileFull(SessionBase, Generic[T]):
 
 	def __enter__(self) -> Tuple[SessionFileFull, JSONSerializable | T]:
 		with safe_context(super(), self, db_names_to_lock=self.db_name):
-			self.data_handle = io_unsafe.read(self.db_name)
+			raw_bytes = io_bytes.read(self.db_name)
+			self._file_hash = hashlib.sha256(raw_bytes).hexdigest()
+			self.data_handle = orjson.loads(raw_bytes)
 			return self, type_cast(self.data_handle, self.as_type)
 
 	def write(self):
 		super().write()
-		io_unsafe.write(self.db_name, self.data_handle)
+		io_unsafe.write(self.db_name, self.data_handle, expected_hash=self._file_hash)
 
 
 class SessionFileKey(SessionBase, Generic[T]):
@@ -127,7 +132,9 @@ class SessionFileWhere(SessionBase, Generic[T]):
 
 	def __enter__(self) -> Tuple[SessionFileWhere, JSONSerializable | T]:
 		with safe_context(super(), self, db_names_to_lock=self.db_name):
-			self.original_data = io_unsafe.read(self.db_name)
+			raw_bytes = io_bytes.read(self.db_name)
+			self._file_hash = hashlib.sha256(raw_bytes).hexdigest()
+			self.original_data = orjson.loads(raw_bytes)
 			for k, v in self.original_data.items():
 				if self.where(k, v):
 					self.data_handle[k] = v
@@ -136,7 +143,7 @@ class SessionFileWhere(SessionBase, Generic[T]):
 	def write(self):
 		super().write()
 		self.original_data.update(self.data_handle)
-		io_unsafe.write(self.db_name, self.original_data)
+		io_unsafe.write(self.db_name, self.original_data, expected_hash=self._file_hash)
 
 
 ########################################################################################
@@ -159,13 +166,19 @@ class SessionDirFull(SessionBase, Generic[T]):
 
 	def __enter__(self) -> Tuple[SessionDirFull, JSONSerializable | T]:
 		with safe_context(super(), self, db_names_to_lock=self.db_name):
-			self.data_handle = {n.split("/")[-1]: io_unsafe.read(n) for n in self.db_name}
+			self._file_hashes = {}
+			self.data_handle = {}
+			for n in self.db_name:
+				raw_bytes = io_bytes.read(n)
+				self._file_hashes[n.split("/")[-1]] = hashlib.sha256(raw_bytes).hexdigest()
+				self.data_handle[n.split("/")[-1]] = orjson.loads(raw_bytes)
 			return self, type_cast(self.data_handle, self.as_type)
 
 	def write(self):
 		super().write()
 		for name in self.db_name:
-			io_unsafe.write(name, self.data_handle[name.split("/")[-1]])
+			short = name.split("/")[-1]
+			io_unsafe.write(name, self.data_handle[short], expected_hash=self._file_hashes[short])
 
 
 class SessionDirWhere(SessionBase, Generic[T]):
@@ -184,12 +197,15 @@ class SessionDirWhere(SessionBase, Generic[T]):
 	def __enter__(self) -> Tuple[SessionDirWhere, JSONSerializable | T]:
 		with safe_context(super(), self):
 			selected_db_names, write_lock = [], []
+			self._file_hashes = {}
 			for db_name in self.db_name:
 				lock = locking.WriteLock(db_name)
 				lock._lock()
-				k, v = db_name.split("/")[-1], io_unsafe.read(db_name)
+				raw_bytes = io_bytes.read(db_name)
+				k, v = db_name.split("/")[-1], orjson.loads(raw_bytes)
 				if self.where(k, v):
 					self.data_handle[k] = v
+					self._file_hashes[k] = hashlib.sha256(raw_bytes).hexdigest()
 					write_lock.append(lock)
 					selected_db_names.append(db_name)
 				else:
@@ -201,4 +217,5 @@ class SessionDirWhere(SessionBase, Generic[T]):
 	def write(self):
 		super().write()
 		for name in self.db_name:
-			io_unsafe.write(name, self.data_handle[name.split("/")[-1]])
+			short = name.split("/")[-1]
+			io_unsafe.write(name, self.data_handle[short], expected_hash=self._file_hashes[short])

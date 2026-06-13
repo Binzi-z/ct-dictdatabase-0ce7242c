@@ -82,8 +82,8 @@ class Indexer:
 
 		if self.data.get(key, None) is not None:
 			delta = end_index - old_value_end
-			for entry in self.data.values():
-				if entry[0] > old_value_end:
+			for k, entry in self.data.items():
+				if k != key and entry[0] >= old_value_end:
 					entry[0] += delta
 					entry[1] += delta
 

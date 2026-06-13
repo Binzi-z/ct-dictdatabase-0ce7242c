@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 from dataclasses import dataclass
 
 import orjson
 
 from . import byte_codes, config, indexing, io_bytes, utils
+
+
+class ConcurrencyError(RuntimeError):
+	"""Raised when the underlying file was modified between session read and write,
+	making it unsafe to commit changes."""
+	pass
 
 
 @dataclass(frozen=True)  # slots=True not supported by python 3.8 and 3.9
@@ -26,6 +34,7 @@ class PartialFileHandle:
 	indent_level: int
 	indent_with: str
 	indexer: indexing.Indexer
+	file_hash: str
 
 
 ########################################################################################
@@ -118,13 +127,37 @@ def serialize_data_to_json_bytes(data: dict) -> bytes:
 		return db_dump.encode()
 
 
-def write(db_name: str, data: dict) -> None:
+def invalidate_index(db_name: str) -> None:
+	"""Delete the .index sidecar file for db_name, if it exists.
+	Called after full writes since all byte offsets become stale."""
+	normalized = db_name.replace("/", "___")
+	index_path = os.path.join(config.storage_directory, ".ddb", f"{normalized}.index")
+	with contextlib.suppress(FileNotFoundError):
+		os.remove(index_path)
+
+
+def write(db_name: str, data: dict, *, expected_hash: str = None) -> None:
 	"""
 	Write the dict db dumped as a json string
 	to the file of the db_path.
+
+	Args:
+	- `db_name`: The name of the database to write to.
+	- `data`: The data to write.
+	- `expected_hash`: Optional SHA-256 hex digest of the file at read time.
+	  If provided, the current file is hashed and compared; a mismatch raises
+	  ConcurrencyError instead of writing potentially stale data.
 	"""
+	if expected_hash is not None:
+		current_bytes = io_bytes.read(db_name)
+		if hashlib.sha256(current_bytes).hexdigest() != expected_hash:
+			raise ConcurrencyError(
+				f'File "{db_name}" was modified between session read and write. '
+				"Cannot safely merge — release lock and retry."
+			)
 	data_bytes = serialize_data_to_json_bytes(data)
 	io_bytes.write(db_name, data_bytes)
+	invalidate_index(db_name)
 
 
 ################################################################################
@@ -158,6 +191,7 @@ def try_get_partial_file_handle_by_index(
 			return None, all_file_bytes
 		value_data = orjson.loads(value_bytes)
 		partial_dict = PartialDict(all_file_bytes[:start], key, value_data, start, end, all_file_bytes[end:])
+		file_hash = hashlib.sha256(all_file_bytes).hexdigest()
 
 	# If compression is disabled, only the value and suffix have to be read
 	else:
@@ -170,8 +204,11 @@ def try_get_partial_file_handle_by_index(
 			return None, prefix_bytes + value_and_suffix_bytes
 		value_data = orjson.loads(value_bytes)
 		partial_dict = PartialDict(None, key, value_data, start, end, value_and_suffix_bytes[value_length:])
+		# Need full file bytes for the merge-safety hash
+		prefix_bytes = io_bytes.read(db_name, end=start)
+		file_hash = hashlib.sha256(prefix_bytes + value_and_suffix_bytes).hexdigest()
 
-	return PartialFileHandle(db_name, partial_dict, indent_level, indent_with, indexer), None
+	return PartialFileHandle(db_name, partial_dict, indent_level, indent_with, indexer, file_hash), None
 
 
 def get_partial_file_handle(db_name: str, key: str) -> PartialFileHandle:
@@ -205,13 +242,24 @@ def get_partial_file_handle(db_name: str, key: str) -> PartialFileHandle:
 	partial_value = orjson.loads(all_file_bytes[start:end])
 	prefix_bytes = all_file_bytes[:start] if config.use_compression else None
 	partial_dict = PartialDict(prefix_bytes, key, partial_value, start, end, all_file_bytes[end:])
-	return PartialFileHandle(db_name, partial_dict, indent_level, indent_with, indexer)
+	file_hash = hashlib.sha256(all_file_bytes).hexdigest()
+	return PartialFileHandle(db_name, partial_dict, indent_level, indent_with, indexer, file_hash)
 
 
 def partial_write(pf: PartialFileHandle) -> None:
 	"""
 	Write a partial file handle to the db.
+	Verifies the file has not been modified since the handle was created.
+	Raises ConcurrencyError if the file was externally modified.
 	"""
+
+	# Merge-safety: verify the file has not changed since session read
+	current_bytes = io_bytes.read(pf.db_name)
+	if hashlib.sha256(current_bytes).hexdigest() != pf.file_hash:
+		raise ConcurrencyError(
+			f'File "{pf.db_name}" was modified between session read and write. '
+			"Cannot safely merge — release lock and retry."
+		)
 
 	partial_bytes = serialize_data_to_json_bytes(pf.partial_dict.value)
 
